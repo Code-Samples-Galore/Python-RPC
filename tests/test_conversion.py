@@ -30,11 +30,20 @@ class TestConvertValueForXmlrpc:
         assert result == f"__FLOAT__{large_float}"
 
     def test_strings_unchanged(self):
-        """Test that strings are not converted"""
+        """Test that ordinary strings are not converted"""
         assert convert_value_for_xmlrpc("hello") == "hello"
         assert convert_value_for_xmlrpc("123") == "123"
-        assert convert_value_for_xmlrpc("__INT__42") == "__INT__42"  # Already a marker
         assert convert_value_for_xmlrpc("") == ""
+        assert convert_value_for_xmlrpc("__INVALID__42") == "__INVALID__42"
+
+    def test_marker_like_strings_are_escaped(self):
+        """Strings that collide with a wire marker are escaped, not left bare.
+
+        Left bare they would decode back as numbers on the far side.
+        """
+        assert convert_value_for_xmlrpc("__INT__42") == "__STR____INT__42"
+        assert convert_value_for_xmlrpc("__FLOAT__1.5") == "__STR____FLOAT__1.5"
+        assert convert_value_for_xmlrpc("__STR__x") == "__STR____STR__x"
 
     def test_other_types_unchanged(self):
         """Test that other types remain unchanged"""
@@ -223,6 +232,25 @@ class TestRoundTripConversion:
         assert restored == original
         assert type(restored) == type(original)
 
+    @pytest.mark.parametrize("original", [
+        "__INT__42",
+        "__FLOAT__3.14",
+        "__STR__already_escaped",
+        "__INT__not_a_number",
+        "__INT__",
+    ])
+    def test_roundtrip_marker_like_strings(self, original):
+        """A string that looks like a marker must survive as that exact string"""
+        restored = convert_value_from_xmlrpc(convert_value_for_xmlrpc(original))
+        assert restored == original
+        assert isinstance(restored, str)
+
+    def test_roundtrip_marker_like_strings_in_containers(self):
+        """Escaping must apply inside nested lists and dicts too"""
+        original = {"a": ["__INT__1", {"b": "__FLOAT__2.0"}], "c": 3}
+        restored = convert_value_from_xmlrpc(convert_value_for_xmlrpc(original))
+        assert restored == original
+
     def test_roundtrip_complex_structures(self):
         """Test complex structure round-trip conversion"""
         original = {
@@ -277,6 +305,21 @@ class TestDataClassConversion:
 
         data_string = Data(result="hello")
         assert data_string.get_result() == "hello"
+
+    def test_data_class_get_args_decodes(self):
+        """get_args must return original types, matching get_result"""
+        data = Data(42, 3.14, "hello", True)
+        assert data.get_args() == (42, 3.14, "hello", True)
+
+    def test_data_class_get_kwargs_decodes(self):
+        """get_kwargs must return original types, matching get_result"""
+        data = Data(x=42, y=3.14, name="hello", active=True)
+        assert data.get_kwargs() == {"x": 42, "y": 3.14, "name": "hello", "active": True}
+
+    def test_data_class_rejects_non_serializable(self):
+        """Non-JSON-serializable arguments are rejected up front"""
+        with pytest.raises(ValueError, match="Non-JSON serializable"):
+            Data(object())
 
 
 class TestEdgeCases:

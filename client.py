@@ -1,4 +1,5 @@
 import os
+import sys
 import xmlrpc.client
 import ssl
 import typer
@@ -10,10 +11,43 @@ from utils import Data, convert_value_from_xmlrpc
 logs_dir = "logs"
 os.makedirs(logs_dir, exist_ok=True)
 
-# Configure loguru logger
-logger.add(os.path.join(logs_dir, "client.log"), rotation="1 MB", level="INFO")
+# Configure loguru logger. Loguru installs a DEBUG-level stderr sink by
+# default, which prints ~17 internal tracing lines per call; replace it so
+# both sinks honour LOG_LEVEL (INFO unless overridden).
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logger.remove()
+logger.add(sys.stderr, level=LOG_LEVEL)
+logger.add(os.path.join(logs_dir, "client.log"), rotation="1 MB", level=LOG_LEVEL)
 
 app = typer.Typer(help="XML-RPC Client - Call math functions on XML-RPC servers")
+
+
+class RPCError(Exception):
+    """Raised when the server reports an error response."""
+
+    def __init__(self, message, response_code=None):
+        super().__init__(message)
+        self.message = message
+        self.response_code = response_code
+
+
+def parse_number(raw):
+    """Parse a CLI numeric argument, keeping integers exact.
+
+    Annotating the CLI arguments as float would coerce 9223372036854775807 to
+    9.223372036854776e+18, defeating the arbitrary-precision integer support
+    that the wire protocol exists to provide.
+    """
+    text = str(raw).strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        raise typer.BadParameter(f"{raw!r} is not a valid number")
+
 
 class DataServerProxy(xmlrpc.client.ServerProxy):
     """ServerProxy that automatically wraps arguments in Data for non-system methods."""
@@ -51,7 +85,8 @@ class DataServerProxy(xmlrpc.client.ServerProxy):
             return DataServerProxy._Method(self.__send, full_name)
 
     def __getattr__(self, name):
-        # Prevent infinite recursion by checking for internal attributes first
+        # Prevent infinite recursion by checking for internal attributes first.
+        # The server rejects underscore-prefixed methods anyway.
         if name.startswith('_'):
             raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
@@ -78,8 +113,10 @@ class XMLRPCClient:
         self.server_url = server_url
 
         if server_url.startswith('https://') and not verify_ssl:
-            # Create SSL context that doesn't verify certificates (for self-signed)
-            logger.debug("Creating SSL context for HTTPS with disabled certificate verification")
+            # Create SSL context that doesn't verify certificates (for self-signed).
+            # This accepts any certificate, so it offers no protection against an
+            # active attacker - it is for local development only.
+            logger.warning("TLS certificate verification is disabled for {}", server_url)
             context = ssl.create_default_context()
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
@@ -107,107 +144,109 @@ class XMLRPCClient:
             logger.error("Connection test failed for {}: {}", self.server_url, e)
             return False
 
-    def _print_result(self, operation, result):
-        """Helper method to print results from Data objects"""
-        logger.debug("_print_result called with operation={}, result={}", operation, result)
-        if isinstance(result, dict) and result.get('_is_data_object', False):
-            response_code = result.get('response_code', 'unknown')
-            actual_result = result.get('result')
-            error = result.get('error')
-
-            if error:
-                print(f"{operation} - Code: {response_code}, Error: {error}")
-                logger.warning("Operation {} returned error: {} (Code: {})", operation, error, response_code)
-            else:
-                print(f"{operation} = {actual_result} (Code: {response_code})")
-                logger.info("Operation {} successful: {} (Code: {})", operation, actual_result, response_code)
-        else:
-            print(f"{operation} = {result}")
-            logger.info("Operation {} returned: {}", operation, result)
-
     def _return_result(self, result):
+        """Unwrap a server response, decoding wire markers back to real types.
+
+        Raises:
+            RPCError: if the server reported an error response.
+        """
         logger.debug("_return_result called with result={}", result)
         if isinstance(result, dict) and result.get('_is_data_object', False):
             response_code = result.get('response_code', 'unknown')
-            actual_result = result.get('result')
             error = result.get('error')
 
             if error:
                 logger.error("Server returned error: {} (Code: {})", error, response_code)
-                raise Exception(f"Error: {error} (Code: {response_code})")
-            else:
-                # Convert string representations back to int/float for final result
-                converted_result = convert_value_from_xmlrpc(actual_result)
-                logger.debug("Converted result from {} to {}", actual_result, converted_result)
-                return converted_result
+                raise RPCError(error, response_code)
+
+            # Convert string representations back to int/float for final result
+            actual_result = result.get('result')
+            converted_result = convert_value_from_xmlrpc(actual_result)
+            logger.debug("Converted result from {} to {}", actual_result, converted_result)
+            return converted_result
         else:
             # Convert direct results as well
             converted_result = convert_value_from_xmlrpc(result)
             logger.debug("Converted direct result from {} to {}", result, converted_result)
             return converted_result
 
-    def call_math_function(self, operation: str, x: float, y: float):
-        """Call a math function on the server"""
-        logger.debug("call_math_function: operation={}, x={}, y={}", operation, x, y)
-        try:
-            # Arguments are automatically wrapped in Data by DataServerProxy
-            result = getattr(self.proxy, operation)(x=x, y=y)
+    def call_math_function(self, operation: str, x, y):
+        """Call a math function on the server and print the decoded result.
 
-            self._print_result(f"{operation}({x}, {y})", result)
-            actual_result = self._return_result(result)
-            logger.success("Math function {}({}, {}) completed successfully: {}", operation, x, y, actual_result)
-            return actual_result
-        except Exception as e:
-            print(f"Error calling {operation}({x}, {y}): {e}")
-            logger.error("Error calling {}({}, {}): {}", operation, x, y, e)
-            return None
+        Raises:
+            RPCError: if the server reported an error response.
+        """
+        logger.debug("call_math_function: operation={}, x={}, y={}", operation, x, y)
+        # Arguments are automatically wrapped in Data by DataServerProxy
+        response = getattr(self.proxy, operation)(x=x, y=y)
+        value = self._return_result(response)
+        print(f"{operation}({x}, {y}) = {value}")
+        logger.success("Math function {}({}, {}) completed successfully: {}", operation, x, y, value)
+        return value
 
 def get_client(url: str) -> XMLRPCClient:
-    """Get a configured client for the given URL"""
-    client = XMLRPCClient(url, verify_ssl=False)
-    if not client.test_connection(verbose=False):
+    """Get a configured client for the given URL.
+
+    No connection probe is made here: the previous implementation called
+    system.listMethods() before every command, doubling the round trips per
+    invocation. Connection errors surface on the real call instead.
+    """
+    return XMLRPCClient(url, verify_ssl=False)
+
+
+def _run_math(operation: str, x: str, y: str, url: str):
+    """Shared CLI body: parse arguments, call the server, map failures to exit codes."""
+    x_val = parse_number(x)
+    y_val = parse_number(y)
+    client = get_client(url)
+    try:
+        client.call_math_function(operation, x_val, y_val)
+    except RPCError as e:
+        print(f"Error calling {operation}({x_val}, {y_val}): {e.message} (Code: {e.response_code})")
         raise typer.Exit(1)
-    return client
+    except Exception as e:
+        print(f"Error calling {operation}({x_val}, {y_val}): {e}")
+        logger.error("Error calling {}({}, {}): {}", operation, x_val, y_val, e)
+        raise typer.Exit(1)
+
+
+NUMBER_HELP = "Number to operate on (integer or decimal; integers keep full precision)"
 
 @app.command()
 def add(
-    x: float,
-    y: float,
+    x: str = typer.Argument(..., metavar="X", help=NUMBER_HELP),
+    y: str = typer.Argument(..., metavar="Y", help=NUMBER_HELP),
     url: str = typer.Option("http://localhost:8000", help="Server URL"),
 ):
     """Add two numbers"""
-    client = get_client(url)
-    client.call_math_function("add", x, y)
+    _run_math("add", x, y, url)
 
 @app.command()
 def subtract(
-    x: float,
-    y: float,
+    x: str = typer.Argument(..., metavar="X", help=NUMBER_HELP),
+    y: str = typer.Argument(..., metavar="Y", help=NUMBER_HELP),
     url: str = typer.Option("http://localhost:8000", help="Server URL"),
 ):
     """Subtract y from x"""
-    client = get_client(url)
-    client.call_math_function("subtract", x, y)
+    _run_math("subtract", x, y, url)
 
 @app.command()
 def multiply(
-    x: float,
-    y: float,
+    x: str = typer.Argument(..., metavar="X", help=NUMBER_HELP),
+    y: str = typer.Argument(..., metavar="Y", help=NUMBER_HELP),
     url: str = typer.Option("http://localhost:8000", help="Server URL"),
 ):
     """Multiply two numbers"""
-    client = get_client(url)
-    client.call_math_function("multiply", x, y)
+    _run_math("multiply", x, y, url)
 
 @app.command()
 def divide(
-    x: float,
-    y: float,
+    x: str = typer.Argument(..., metavar="X", help=NUMBER_HELP),
+    y: str = typer.Argument(..., metavar="Y", help=NUMBER_HELP),
     url: str = typer.Option("http://localhost:8000", help="Server URL"),
 ):
     """Divide x by y"""
-    client = get_client(url)
-    client.call_math_function("divide", x, y)
+    _run_math("divide", x, y, url)
 
 @app.command()
 def list_methods(
@@ -217,11 +256,13 @@ def list_methods(
     client = get_client(url)
     try:
         methods = client.proxy.system.listMethods()
-        print("Available methods:")
-        for method in methods:
-            print(f"  - {method}")
     except Exception as e:
         print(f"Error listing methods: {e}")
+        logger.error("Error listing methods on {}: {}", url, e)
+        raise typer.Exit(1)
+    print("Available methods:")
+    for method in methods:
+        print(f"  - {method}")
 
 @app.command()
 def test(
